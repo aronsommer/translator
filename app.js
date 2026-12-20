@@ -7,8 +7,10 @@ const MODELS = {
   "gemini-3.5-flash-lite": { temperature: 0 },
   "gemini-3.6-flash": {},
 };
-// Lines per request, as Gemini rejects a too large schema; 13 lines worked, about 70 did not.
-const CHUNK = 15;
+// Most lines and words per request, as Gemini rejects a too large schema: 13 lines and 70 words
+// worked, about 70 lines or 136 words did not.
+const MAX_LINES = 15;
+const MAX_WORDS = 60;
 // Characters per output line, so it fits the output box on a desktop screen.
 const WIDTH = 96;
 // Each target language with its code, which picks the voice that reads it.
@@ -164,11 +166,16 @@ form.onsubmit = async (event) => {
   const language = LANGUAGES[target.value];
   // Each line as its words, so the words shown are exactly the ones pasted.
   const pasted = original.split("\n").map(split);
-  const filled = pasted.filter((words) => words.length);
+  const pieces = pasted.flatMap(cut);
   try {
     const ai = new GoogleGenAI({ apiKey: key.value.trim() });
     const chunks = [];
-    for (let i = 0; i < filled.length; i += CHUNK) chunks.push(filled.slice(i, i + CHUNK));
+    for (const piece of pieces) {
+      const chunk = chunks.at(-1);
+      if (!chunk || chunk.length === MAX_LINES || chunk.flat().length + piece.length > MAX_WORDS)
+        chunks.push([piece]);
+      else chunk.push(piece);
+    }
     const responses = await Promise.all(
       chunks.map((chunk) =>
         ai.models.generateContent({
@@ -216,18 +223,19 @@ form.onsubmit = async (event) => {
     const answers = responses.map((response) => JSON.parse(response.text));
     const glossed = answers.flatMap((answer) => answer.lines);
     // A safeguard, should the model not keep to the schema.
-    if (filled.some((words, i) => glossed[i]?.words.length !== words.length))
+    if (pieces.some((words, i) => glossed[i]?.words.length !== words.length))
       throw new Error("The meanings do not match the words, please try again");
     // Writing each word keeps the model's meanings on the right words, but the pasted words are shown.
     lines = pasted.map((words) => {
       if (!words.length) return null;
-      const line = glossed.shift();
+      const parts = glossed.splice(0, cut(words).length);
+      const entries = parts.flatMap((part) => part.words);
       return {
         words: words.map((word, i) => {
-          const [, meaning, base] = line.words[i];
+          const [, meaning, base] = entries[i];
           return [word, meaning, bare(base) === bare(word) ? "" : base];
         }),
-        translation: line.translation,
+        translation: parts.map((part) => part.translation).join(" "),
       };
     });
     speech = {
@@ -288,6 +296,22 @@ function stop() {
     button.textContent = READ[button.id];
     button.disabled = !speech?.[button.id].content;
   }
+}
+
+// Cuts a line's words into pieces of at most MAX_WORDS, after the end of a sentence if possible.
+function cut(words) {
+  const pieces = [];
+  while (words.length) {
+    let end = words.length;
+    if (end > MAX_WORDS)
+      end =
+        words
+          .slice(0, MAX_WORDS)
+          .findLastIndex((word) => /[.!?…。！？][^\p{L}\p{N}]*$/u.test(word)) + 1 || MAX_WORDS;
+    pieces.push(words.slice(0, end));
+    words = words.slice(end);
+  }
+  return pieces;
 }
 
 // Splits a line at spaces, and text in scripts without spaces into its words, each keeping its punctuation.
