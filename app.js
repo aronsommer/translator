@@ -11,26 +11,31 @@ const MODELS = {
 const CHUNK = 15;
 // Characters per output line, so it fits the output box on a desktop screen.
 const WIDTH = 96;
-const LANGUAGES = [
-  "Arabic",
-  "Chinese (Simplified, 简体中文)",
-  "Chinese (Traditional, 繁體中文)",
-  "Czech",
-  "Dutch",
-  "English",
-  "French",
-  "German",
-  "Hindi",
-  "Italian",
-  "Japanese",
-  "Korean",
-  "Polish",
-  "Portuguese",
-  "Russian",
-  "Spanish",
-  "Turkish",
-  "Ukrainian",
-];
+// Each target language with its code, which picks the voice that reads it.
+const LANGUAGES = {
+  Arabic: "ar",
+  "Chinese (Simplified, 简体中文)": "zh-CN",
+  "Chinese (Traditional, 繁體中文)": "zh-TW",
+  Czech: "cs",
+  Dutch: "nl",
+  English: "en",
+  French: "fr",
+  German: "de",
+  Hindi: "hi",
+  Italian: "it",
+  Japanese: "ja",
+  Korean: "ko",
+  Polish: "pl",
+  Portuguese: "pt",
+  Russian: "ru",
+  Spanish: "es",
+  Turkish: "tr",
+  Ukrainian: "uk",
+};
+// The label of each button that reads a text aloud.
+const READ = { readOriginal: "Read original", readTranslation: "Read translation" };
+// The reading speed, where 1 is normal.
+const RATE = 0.5;
 // The class of each field of a word: the word, its meaning and its base form.
 const FIELDS = ["word", "meaning", "base"];
 // Scripts written without spaces between words, which are split by a dictionary instead.
@@ -56,6 +61,8 @@ const [
   key,
   copy,
   print,
+  readOriginal,
+  readTranslation,
   status,
   out,
   showMeaning,
@@ -70,6 +77,8 @@ const [
   "key",
   "copy",
   "print",
+  "readOriginal",
+  "readTranslation",
   "status",
   "out",
   "showMeaning",
@@ -85,8 +94,12 @@ const store = {
 
 // The last translated lines, each as its words and translation; an empty line of the text is null.
 let lines = JSON.parse(store.get("lines")) ?? [];
+// What each read button reads, as its language code and content.
+let speech = JSON.parse(store.get("speech"));
+// The button being read and its utterances, else null.
+let reading = null;
 
-target.append(...LANGUAGES.map((language) => new Option(language)));
+target.append(...Object.keys(LANGUAGES).map((language) => new Option(language)));
 target.value = store.get("target") ?? "German";
 key.value = store.get("apiKey") ?? "";
 text.value = store.get("text") ?? "";
@@ -124,8 +137,16 @@ copy.onclick = async () => {
 
 print.onclick = () => window.print();
 
+for (const button of [readOriginal, readTranslation])
+  button.onclick = () => (reading?.button === button ? stop() : read(button));
+stop();
+// Leaving the page ends the reading.
+window.onpagehide = stop;
+
 form.onsubmit = async (event) => {
   event.preventDefault();
+  // Cmd/Ctrl+Enter also submits while the button is disabled.
+  if (go.disabled) return;
   if (!key.value.trim()) {
     status.textContent = "Enter a Gemini API key first";
     return;
@@ -137,8 +158,12 @@ form.onsubmit = async (event) => {
   const timer = setInterval(() => (status.textContent = `Translating … ${++seconds} s`), 1000);
   lines = [];
   render();
+  speech = null;
+  stop();
+  const original = text.value.trim();
+  const language = LANGUAGES[target.value];
   // Each line as its words, so the words shown are exactly the ones pasted.
-  const pasted = text.value.trim().split("\n").map(split);
+  const pasted = original.split("\n").map(split);
   const filled = pasted.filter((words) => words.length);
   try {
     const ai = new GoogleGenAI({ apiKey: key.value.trim() });
@@ -148,14 +173,15 @@ form.onsubmit = async (event) => {
       chunks.map((chunk) =>
         ai.models.generateContent({
           model: model.value,
-          contents: JSON.stringify({ text: text.value.trim(), lines: chunk }),
+          contents: JSON.stringify({ text: original, lines: chunk }),
           config: {
             ...MODELS[model.value],
-            systemInstruction: `The input is a JSON object of a whole text and some of its lines, each an array of its words. For each of these lines, list every word in order as [word, meaning, base form]: the word as given, its literal meaning in ${target.value} in that context with the word's punctuation, and its dictionary form in the text's language. Then translate the line into natural ${target.value}, in the context of the whole text, with the line's first-letter case and end punctuation.`,
+            systemInstruction: `The input is a JSON object of a whole text and some of its lines, each an array of its words. For each of these lines, list every word in order as [word, meaning, base form]: the word as given, its literal meaning in ${target.value} in that context with the word's punctuation, and its dictionary form in the text's language. Then translate the line into natural ${target.value}, in the context of the whole text, with the line's first-letter case and end punctuation. Also give the BCP 47 code of the text's language.`,
             responseMimeType: "application/json",
             responseJsonSchema: {
               type: "object",
               properties: {
+                language: { type: "string" },
                 lines: {
                   type: "array",
                   minItems: chunk.length,
@@ -181,13 +207,14 @@ form.onsubmit = async (event) => {
                   })),
                 },
               },
-              required: ["lines"],
+              required: ["language", "lines"],
             },
           },
         }),
       ),
     );
-    const glossed = responses.flatMap((response) => JSON.parse(response.text).lines);
+    const answers = responses.map((response) => JSON.parse(response.text));
+    const glossed = answers.flatMap((answer) => answer.lines);
     // A safeguard, should the model not keep to the schema.
     if (filled.some((words, i) => glossed[i]?.words.length !== words.length))
       throw new Error("The meanings do not match the words, please try again");
@@ -203,8 +230,20 @@ form.onsubmit = async (event) => {
         translation: line.translation,
       };
     });
+    speech = {
+      readOriginal: { language: answers[0]?.language, content: original },
+      readTranslation: {
+        language,
+        content: lines
+          .map((line) => line?.translation ?? "")
+          .join("\n")
+          .trim(),
+      },
+    };
     store.set("lines", JSON.stringify(lines));
+    store.set("speech", JSON.stringify(speech));
     render();
+    stop();
     status.textContent = "";
   } catch (error) {
     status.textContent = `Error: ${error.message}`;
@@ -212,6 +251,44 @@ form.onsubmit = async (event) => {
   clearInterval(timer);
   go.disabled = false;
 };
+
+// Reads the button's text aloud, sentence by sentence, as Chrome can break off long utterances.
+function read(button) {
+  stop();
+  status.textContent = "";
+  const { language, content } = speech[button.id];
+  const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(content);
+  const utterances = Array.from(sentences, ({ segment }) => segment.trim())
+    .filter(Boolean)
+    .map((sentence) => {
+      const utterance = new SpeechSynthesisUtterance(sentence);
+      utterance.lang = language;
+      utterance.rate = RATE;
+      return utterance;
+    });
+  const current = (reading = { button, utterances });
+  button.textContent = "Stop";
+  for (const utterance of utterances) {
+    // A stopped reading also reports an error, but is no longer the current one.
+    utterance.onerror = ({ error }) => {
+      if (reading !== current) return;
+      stop();
+      status.textContent = `Error: ${error}`;
+    };
+    speechSynthesis.speak(utterance);
+  }
+  utterances.at(-1).onend = () => reading === current && stop();
+}
+
+// Ends any reading and resets the read buttons, which need a text to read.
+function stop() {
+  reading = null;
+  speechSynthesis.cancel();
+  for (const button of [readOriginal, readTranslation]) {
+    button.textContent = READ[button.id];
+    button.disabled = !speech?.[button.id].content;
+  }
+}
 
 // Splits a line at spaces, and text in scripts without spaces into its words, each keeping its punctuation.
 function split(line) {
